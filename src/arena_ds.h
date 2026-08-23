@@ -1,6 +1,250 @@
+/*
+ * arena_ds.h -- v0.1 -- single-header arena allocator, dynamic array,
+ * and hash map for C, loosely modeled on stb_ds.h's API.
+ *
+ * To use this library, do this in *one* C file:
+ *     #define ARENA_DS_IMPLEMENTATION
+ *     #include "arena_ds.h"
+ *
+ * Include normally (without the #define) everywhere else.
+ *
+ * TABLE OF CONTENTS
+ *
+ *   Compile-time options
+ *   Documentation - Arena
+ *   Documentation - Dynamic arrays
+ *   Documentation - Hash maps & string maps
+ *   Notes
+ *   Notes - differences from stb_ds
+ *
+ * COMPILE-TIME OPTIONS
+ *
+ *   #define ARENA_DEFAULT_BLOCK_SIZE <n>
+ *
+ *     Size in bytes of each underlying ArenaBlock when the arena needs
+ *     to grow and no existing block is large enough. Default is 4096.
+ *     A single allocation larger than this will get its own
+ *     oversized block. Redefine before including this header with
+ *     ARENA_DS_IMPLEMENTATION defined.
+ *
+ * DOCUMENTATION - ARENA
+ *
+ *   Non-function interface:
+ *
+ *     Declare an arena:
+ *       Arena arena = {0};
+ *
+ *   Function interface:
+ *
+ *     arena_alloc:
+ *       void *arena_alloc(Arena *arena, size_t size);
+ *         Returns `size` bytes of zero-initialized-on-first-use memory,
+ *         aligned to alignof(max_align_t). Reuses space in existing
+ *         blocks (checking the current block first, then later blocks)
+ *         before creating a new block. Returns NULL on allocation
+ *         failure or if size == 0.
+ *
+ *     arena_realloc:
+ *       void *arena_realloc(Arena *arena, void *ptr,
+ *                            size_t old_size, size_t new_size);
+ *         Grows or shrinks an existing allocation. `old_size` must be
+ *         the exact size originally requested for `ptr` (not a
+ *         rounded/aligned size -- the arena does not track this for
+ *         you). If `ptr` is the most recent allocation in the current
+ *         block, this resizes in place with no copy. Otherwise it
+ *         calls arena_alloc() for new_size and memcpy's
+ *         min(old_size, new_size) bytes across. Passing ptr == NULL is
+ *         equivalent to arena_alloc(arena, new_size). Passing
+ *         new_size == 0 returns NULL and does not free anything (the
+ *         arena has no way to free an individual allocation).
+ *
+ *     arena_reset:
+ *       void arena_reset(Arena *arena);
+ *         Invalidates every allocation made from this arena, but keeps
+ *         all underlying blocks allocated for reuse. Use this between
+ *         phases of a program (e.g. per-function compiler passes)
+ *         instead of destroying and recreating the arena.
+ *
+ *     arena_destroy:
+ *       void arena_destroy(Arena *arena);
+ *         Frees every block and returns the arena to its zeroed,
+ *         freshly-initialized state. Safe to reuse after this call.
+ *
+ * DOCUMENTATION - DYNAMIC ARRAYS
+ *
+ *   Arena-backed equivalent of stb_ds's arrput/arrlen/etc. Every
+ *   dynamic array must be grown through the *same* Arena pointer for
+ *   its entire lifetime -- mixing arenas on one array pointer will
+ *   corrupt the arena's bookkeeping.
+ *
+ *   Non-function interface:
+ *
+ *     Declare an empty dynamic array of type T:
+ *       T *foo = NULL;
+ *
+ *     Access the i'th item of array T *foo:
+ *       foo[i]
+ *
+ *   Function interface (actually macros):
+ *
+ *     arrlen:
+ *       ptrdiff_t arrlen(T *a);
+ *         Number of elements currently in the array. 0 for NULL.
+ *
+ *     arrlenu:
+ *       size_t arrlenu(T *a);
+ *         Same as arrlen but unsigned.
+ *
+ *     arrcap:
+ *       size_t arrcap(T *a);
+ *         Number of elements the array can hold before it must grow.
+ *
+ *     arrreserve:
+ *       T *arrreserve(Arena *arena, T *a, size_t n);
+ *         Ensures capacity for at least n total elements without
+ *         changing len. Useful to avoid repeated regrowth when the
+ *         final size is known ahead of time.
+ *
+ *     arrpush:
+ *       T arrpush(Arena *arena, T *a, T value);
+ *         Appends value to the end of the array, growing (amortized
+ *         doubling) if necessary. Returns value.
+ *
+ *     arrpop:
+ *       T arrpop(T *a);
+ *         Removes and returns the last element. Undefined behavior on
+ *         an empty array -- this is an unchecked fast path, same as
+ *         stb_ds's arrpop.
+ *
+ *     arrclear:
+ *       void arrclear(T *a);
+ *         Sets len to 0 without releasing any capacity. No-op on NULL.
+ *
+ * DOCUMENTATION - HASH MAPS & STRING MAPS
+ *
+ *   Given T is a structure type: struct { TK key; TV value; }, where
+ *   `key` MUST be the first member. For string maps, TK must be
+ *   `char *`. Modeled on stb_ds's hm/sh macros, with two differences:
+ *   there is no hmfree/shfree (see Notes below), and growth is always
+ *   a full rehash rather than a realloc, since changing slot count
+ *   changes every key's target slot.
+ *
+ *   Non-function interface:
+ *
+ *     Declare an empty hash map of type T:
+ *       T *foo = NULL;
+ *
+ *   Function interface (actually macros):
+ *
+ *     hmlen, shlen:
+ *       ptrdiff_t hmlen(T *m);
+ *         Number of live entries. 0 for NULL.
+ *
+ *     hmlenu, shlenu:
+ *       size_t hmlenu(T *m);
+ *         Same as hmlen but unsigned.
+ *
+ *     hmcap, shcap:
+ *       size_t hmcap(T *m);
+ *         Current slot count (not the same as live entry count --
+ *         this is capacity before a rehash is triggered).
+ *
+ *     hmput:
+ *       TV hmput(Arena *arena, T *m, TK key, TV value);
+ *         Inserts or updates the <key, value> pair. Triggers a rehash
+ *         (grow, or just to clear tombstone pressure) if the map is
+ *         over ~70% loaded. NOTE: unlike stb_ds, `key` is evaluated
+ *         twice in this macro -- don't pass an expression with side
+ *         effects.
+ *
+ *     shput:
+ *       TV shput(Arena *arena, T *m, char *key, TV value);
+ *         Like hmput, but for string keys. The key string is
+ *         duplicated into the arena on insert, so the caller's string
+ *         does not need to outlive the map. `key` is evaluated once.
+ *
+ *     hmgeti, shgeti:
+ *       ptrdiff_t hmgeti(T *m, TK key);
+ *       ptrdiff_t shgeti(T *m, char *key);
+ *         Returns the index of `key` in the map's storage, or -1 if
+ *         not present. -1 for a NULL map.
+ *
+ *     hmgetp_null, shgetp_null:
+ *       T *hmgetp_null(T *m, TK key);
+ *       T *shgetp_null(T *m, char *key);
+ *         Pointer to the <key,value> entry, or NULL if not present.
+ *
+ *     hmget, shget:
+ *       TV hmget(T *m, TK key);
+ *       TV shget(T *m, char *key);
+ *         Value for `key`. Dereferences hmgetp_null/shgetp_null --
+ *         calling this when the key is absent is undefined behavior
+ *         (NULL pointer dereference). Check hmgeti/shgeti >= 0 first,
+ *         or use hmget_or/shget_or below.
+ *
+ *     hmget_or, shget_or:
+ *       TV hmget_or(T *m, TK key, TV dflt);
+ *       TV shget_or(T *m, char *key, TV dflt);
+ *         Like hmget/shget, but returns `dflt` instead of dereferencing
+ *         a NULL pointer when the key is absent. There is no
+ *         hmdefault/shdefault mechanism here -- use this instead.
+ *
+ *     hmdel, shdel:
+ *       int hmdel(T *m, TK key);
+ *       int shdel(T *m, char *key);
+ *         Tombstones the entry for `key` if present, returns 1.
+ *         Returns 0 if the key was not found. Does not shrink the
+ *         table or reclaim the arena memory backing the entry.
+ *
+ * NOTES
+ *
+ *   * arrpush/hmput/shput are macros that write back through the
+ *     pointer argument (a = ...). The pointer is not stable across
+ *     calls that grow the structure -- always use the same variable
+ *     you pass in, the same way you would with a value returned from
+ *     realloc().
+ *
+ *   * Everything in this file is single-threaded. No thread-safe
+ *     variants (hmget_ts etc. from stb_ds) are provided.
+ *
+ *   * ArrayHeader is two size_t fields (16 bytes on a 64-bit target),
+ *     so the element region immediately following it is only
+ *     guaranteed 8-byte aligned, not max_align_t-aligned. Fine for
+ *     arrays of pointers, ints, or ordinary structs; a concern only if
+ *     you store something that specifically needs 16-byte alignment.
+ *
+ * NOTES - DIFFERENCES FROM STB_DS
+ *
+ *   * No arrfree/hmfree/shfree. Nothing in this library frees a
+ *     single allocation -- the arena owns everything. Reclaim memory
+ *     with arena_reset() (invalidates all allocations from that
+ *     arena) or arena_destroy() (frees everything). Design your
+ *     arena lifetimes (e.g. one per compiler pass, one per scope)
+ *     around this instead of per-structure frees.
+ *
+ *   * No hmdefault/shdefault/hmdefaults/shdefaults. Use
+ *     hmget_or/shget_or at each call site instead of setting a
+ *     standing default on the map.
+ *
+ *   * Hash map growth is always a rehash into fresh arena memory
+ *     (old slot table becomes unreachable garbage until the arena is
+ *     reset), not a realloc. This is inherent to open addressing --
+ *     changing the slot count changes every key's probe sequence.
+ *     Dynamic arrays, by contrast, do grow via arena_realloc() and
+ *     will resize in place when possible.
+ *
+ *   * String map keys are always arena-duplicated on insert (stb_ds's
+ *     STBDS_SH_ARENA behavior is effectively the only mode -- there
+ *     is no STBDS_SH_DEFAULT/STBDS_SH_STRDUP equivalent).
+ *
+ *   * hmput/shput do not return the inserted value the way stb_ds's
+ *     macros do (stb_ds: `hmput(t,k,v)` evaluates to v via the final
+ *     comma expression). Here they evaluate to the assignment result;
+ *     don't rely on the macro's expression value, just use it as a
+ *     statement.
+ */
 #ifndef ARENA_DS_H
 #define ARENA_DS_H
-
 #include <stdalign.h>
 #include <stddef.h>
 #include <stdlib.h>
